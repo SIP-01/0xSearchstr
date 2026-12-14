@@ -9,17 +9,29 @@
 
 import { NRelay1 } from '@nostrify/nostrify';
 import { nip19 } from 'nostr-tools';
+import { verifyEvent } from 'nostr-tools/pure';
 import { createLogger } from '../../shared/src/logger.js';
 import { indexDocuments, getSearchIndex } from '../../shared/src/meili.js';
 import { checkContentPolicy } from '../../shared/src/content-policy.js';
 import type { SearchDocument, NostrEvent, CrawlerStatus } from '../../shared/src/types.js';
+import { parseNip35Torrent } from '../../shared/src/nip35.js';
+import { syncNip35Relay } from './nip35-sync.js';
 
 const log = createLogger('nostr-crawler');
 
 // ─── Configuration ───
-const INDEXED_KINDS = [0, 1, 1063, 30023];
+const INDEXED_KINDS = [0, 1, 1063, 2003, 30023];
 const BATCH_SIZE = parseInt(process.env.NOSTR_BATCH_SIZE || '50', 10);
 const FLUSH_INTERVAL_MS = parseInt(process.env.NOSTR_FLUSH_INTERVAL || '5000', 10);
+const NIP35_SOURCE_RELAYS = [...new Set([
+  'wss://relay.nostrface.co',
+  'wss://relay2.nostrface.co',
+  ...(process.env.NIP35_RELAYS || '').split(',').map((url) => url.trim()).filter(Boolean),
+])];
+const NIP35_SYNC_INTERVAL_MS = Math.max(60_000, Number.parseInt(process.env.NIP35_SYNC_INTERVAL_MS || '300000', 10));
+const NIP35_BACKFILL_MAX_PAGES = Math.max(1, Number.parseInt(process.env.NIP35_BACKFILL_MAX_PAGES || '50', 10));
+const NIP35_PAGE_SIZE = Math.max(50, Math.min(2_000, Number.parseInt(process.env.NIP35_PAGE_SIZE || '500', 10)));
+const NIP35_OVERLAP_SEC = Math.max(60, Number.parseInt(process.env.NIP35_OVERLAP_SEC || '900', 10));
 
 /**
  * Default relay list. Override with NOSTR_RELAYS env var (comma-separated).
@@ -37,10 +49,10 @@ const DEFAULT_RELAYS = [
 
 function getRelayUrls(): string[] {
   const envRelays = process.env.NOSTR_RELAYS;
-  if (envRelays) {
-    return envRelays.split(',').map(r => r.trim()).filter(Boolean);
-  }
-  return DEFAULT_RELAYS;
+  const configured = envRelays
+    ? envRelays.split(',').map(r => r.trim()).filter(Boolean)
+    : DEFAULT_RELAYS;
+  return [...new Set([...configured, ...NIP35_SOURCE_RELAYS])];
 }
 
 // ─── Event deduplication ───
@@ -118,8 +130,19 @@ function resolveNostrReferences(content: string): string {
 
 /** Convert a Nostr event to a search document. */
 function eventToDocument(event: NostrEvent): SearchDocument {
-  const tags = event.tags.filter(([n]) => n === 't').map(([, v]) => v);
-  const title = event.tags.find(([n]) => n === 'title')?.[1];
+  const torrent = event.kind === 2003 ? parseNip35Torrent(event) : null;
+  const tags = event.tags.filter(([n]) => n === 't' || n === 'category').map(([, v]) => v);
+  const searchableTorrentMetadata = torrent
+    ? [
+        torrent.description,
+        ...torrent.categories,
+        ...torrent.externalIds,
+        ...torrent.files.map((file) => file.path),
+        ...event.tags.filter(([name]) => ['format', 'license', 'architecture', 'quantization', 'params', 'revision', 'upstream'].includes(name))
+          .map((tag) => tag.slice(1).join(' ')),
+      ].filter(Boolean).join(' ')
+    : undefined;
+  const title = torrent?.title || event.tags.find(([n]) => n === 'title')?.[1];
   const summary = event.tags.find(([n]) => n === 'summary')?.[1];
   const dTag = event.tags.find(([n]) => n === 'd')?.[1];
 
@@ -160,9 +183,10 @@ function eventToDocument(event: NostrEvent): SearchDocument {
   return {
     id: event.id,
     source: 'nostr',
-    content: event.kind === 0 ? profileContent : resolvedContent,
+    content: event.kind === 0 ? profileContent : (searchableTorrentMetadata || resolvedContent),
     title: title || (event.kind === 0 ? authorName : undefined),
-    summary,
+    summary: summary || (torrent ? `${torrent.files.length} file(s) · ${torrent.categories.join(', ')}` : undefined),
+    url: torrent?.magnetUri,
     timestamp: event.created_at,
     date: new Date(event.created_at * 1000).toISOString(),
     kind: event.kind,
@@ -178,6 +202,17 @@ function eventToDocument(event: NostrEvent): SearchDocument {
 function processEvent(event: NostrEvent): void {
   // Deduplicate.
   if (!dedupe(event.id)) return;
+
+  // Do not admit unsigned or structurally invalid model/torrent announcements.
+  if (event.kind === 2003) {
+    const signatureValid = verifyEvent(event as Parameters<typeof verifyEvent>[0]);
+    const torrentValid = parseNip35Torrent(event);
+    if (!signatureValid || !torrentValid) {
+      status.documentsBlocked++;
+      log.debug({ eventId: event.id, signatureValid, torrentValid: Boolean(torrentValid) }, 'Rejected invalid NIP-35 event');
+      return;
+    }
+  }
 
   // Content policy check.
   const verdict = checkContentPolicy(event.content);
@@ -226,6 +261,34 @@ async function subscribeToRelay(url: string): Promise<void> {
   }
 }
 
+const lastNip35SyncByRelay = new Map<string, number>();
+let nip35SyncInFlight: Promise<void> | null = null;
+
+async function syncNip35Sources(): Promise<void> {
+  if (nip35SyncInFlight) return nip35SyncInFlight;
+  const startedAt = Math.floor(Date.now() / 1000);
+  nip35SyncInFlight = (async () => {
+    for (const url of NIP35_SOURCE_RELAYS) {
+      const previousSync = lastNip35SyncByRelay.get(url);
+      const since = previousSync === undefined ? undefined : Math.max(0, previousSync - NIP35_OVERLAP_SEC);
+      try {
+        const result = await syncNip35Relay(url, processEvent, {
+          pageSize: NIP35_PAGE_SIZE,
+          maxPages: NIP35_BACKFILL_MAX_PAGES,
+          ...(since === undefined ? {} : { since }),
+        });
+        log.info({ relay: url, events: result.events, pages: result.pages, complete: result.complete }, since === undefined ? 'Completed NIP-35 initial backfill' : 'Completed NIP-35 incremental refresh');
+        if (result.complete) lastNip35SyncByRelay.set(url, startedAt);
+        else log.warn({ relay: url, pages: result.pages }, 'NIP-35 sync reached its page bound; the next cycle will continue the backfill');
+      } catch (err) {
+        status.errors++;
+        log.error({ err, relay: url }, 'NIP-35 source sync failed; the next cycle will retry with an overlapping cursor');
+      }
+    }
+  })().finally(() => { nip35SyncInFlight = null; });
+  return nip35SyncInFlight;
+}
+
 /** Health check: verify Meilisearch is reachable and index exists. */
 async function healthCheck(): Promise<void> {
   try {
@@ -250,6 +313,10 @@ async function main(): Promise<void> {
 
   // Periodic batch flush.
   setInterval(() => void flushBatch(), FLUSH_INTERVAL_MS);
+
+  // Backfill NostrFace and configured NIP-35 source relays, then refresh every 5 minutes.
+  void syncNip35Sources();
+  setInterval(() => void syncNip35Sources(), NIP35_SYNC_INTERVAL_MS);
 
   // Connect to all relays in parallel.
   const relays = getRelayUrls();
