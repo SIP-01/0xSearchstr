@@ -15,7 +15,7 @@ formats. Current support:
 | NIP-09 | Deletion | 5 | ✅ write (owner retracts moderation labels) |
 | NIP-32 | Labeling (`L`/`l`) | —, 1985 | ✅ write (abuse reports self-label with `0xsearchstr.abuse`; owner moderation labels under `0xsearchstr.moderation`) + ✅ read (owner-signed `hidden` labels filter all users' results) |
 | NIP-34 | Git collaboration | 30617, 1621, 1618, 1617 | ✅ read — Code tab: repos (link `web`/`clone`), issues, PRs, patches from the read-only ngit/GRASP pool (`GIT_RELAYS`) |
-| NIP-35 | Torrents | 2003 | ✅ read — results link the constructed magnet URI |
+| NIP-35 | Torrents | 2003 | ✅ read — validates event signatures and v1 infohashes, parses file/tracker/category metadata and links the constructed magnet URI |
 | NIP-36 | Content warnings | any | ✅ `content-warning` events render collapsed until tapped |
 | NIP-51 | Lists and bookmarks | 10003, 30003 | ✅ save writes and read-modify-write preservation for global kind-10003 list; private items use NIP-44. Saved-list browsing UI and categorized kind-30003 UI are not yet exposed |
 | NIP-73 | External content IDs | — | ✅ NIP-73 web identifiers (k=web, i=normalized URL) used for external reactions and bookmark references |
