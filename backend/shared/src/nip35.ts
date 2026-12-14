@@ -103,7 +103,7 @@ export function parseNip35Torrent(event: Nip35EventLike): Nip35Torrent | null {
     .filter((value): value is string => Boolean(value && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(value))))].slice(0, 32);
   const externalIds = [...new Set(values(event.tags, 'i')
     .map((tag) => tag[1]?.trim())
-    .filter((value): value is string => Boolean(value && value.length <= 200 && /^[a-z0-9_-]+:[^\s]+$/i.test(value))))].slice(0, 64);
+    .filter((value): value is string => Boolean(value && !value.toLowerCase().startsWith('btmh:') && value.length <= 200 && /^[a-z0-9_-]+:[^\s]+$/i.test(value))))].slice(0, 64);
 
   const v2Tags = values(event.tags, 'i')
     .map((tag) => tag[1]?.toLowerCase() ?? '')
