@@ -319,7 +319,7 @@ The `backend/` directory contains a full self-hosted stack for when you want to 
 | Service | Description |
 |---------|-------------|
 | **Meilisearch** | Full-text search index engine |
-| **Nostr Crawler** | NIP-01 subscriber indexing kinds 0/1/30023/1063 |
+| **Nostr Crawler** | Live NIP-01 subscriber (kinds 0, 1, 1063, 2003, 30023) and a checkpointed NIP-35 catalogue refresh |
 | **Clearnet Crawler** | Polite web crawler (robots.txt, rate-limited) |
 | **Tor/I2P Crawler** | Hidden service crawler with content policy enforcement |
 | **NIP-50 Relay** | Search relay proxy bridging Meilisearch to Nostr |
@@ -329,6 +329,37 @@ The `backend/` directory contains a full self-hosted stack for when you want to 
 cp .env.example .env   # Edit MEILI_API_KEY + ABUSE_ADMIN_TOKEN
 docker compose up -d
 ```
+
+### NIP-35 catalogue refresh
+
+`nostr-crawler` indexes kind 2003 (NIP-35 torrent metadata) on two paths. Neither path contacts trackers or downloads torrent bytes.
+
+**Live subscription.** `NOSTR_RELAYS`, or the built-in relay list when that variable is unset or empty, is unioned with the catalogue source set below. A non-empty `NOSTR_RELAYS` replaces the built-in list. Each relay is asked for the latest 500 events of kinds 0, 1, 1063, 2003, and 30023, then left open for new events. That subscription is not a historical backfill. `.env.example` sets a shorter `NOSTR_RELAYS` than the built-in list (`wss://nostr.wine` and `wss://relay.snort.social` are only in the built-in list).
+
+**Catalogue sync.** After Meilisearch is healthy, and then every `NIP35_SYNC_INTERVAL_MS` (default 5 minutes; values below 1 minute are raised to 1 minute), the crawler pages kind 2003 only on the catalogue source set:
+
+- always `wss://relay.nostrface.co` and `wss://relay2.nostrface.co`
+- plus any extra URLs in `NIP35_RELAYS`
+
+`NIP35_RELAYS` adds relays. Removing the NostrFace URLs from it does not stop those two relays from being synced. Compose passes an empty value when the variable is unset, and the two NostrFace relays are still included.
+
+Each cycle, per relay, pulls at most `NIP35_BACKFILL_MAX_PAGES` pages (default 50; the sync function caps this at 200) of `NIP35_PAGE_SIZE` events (default 500, clamped to 50–2000). Each page aborts after 20 seconds. One sync runs at a time; a timer tick during a sync does not start a second one.
+
+Checkpoints are documents in a separate Meilisearch index, `${MEILI_INDEX}_nip35_sync_state` (default `0xsearchstr_nip35_sync_state`). They are not search hits. The crawler creates that index on first use and waits up to 30 seconds for the create task, and the same timeout applies when a checkpoint is written. A failed create is retried on the next cycle. The cursor survives a crawler restart.
+
+| Written | When |
+|---|---|
+| `lastSyncAt`, and `backfillUntil` cleared | The page window finished (a short page that reached EOSE, or no older cursor). |
+| `backfillUntil`, previous `lastSyncAt` kept | The page cap was hit. The next cycle resumes from that older-page cursor. |
+| nothing | The relay throws, including the 20s page timeout. No new checkpoint is written. The next cycle repeats the last persisted window. |
+
+A short page that never reaches EOSE is also incomplete. With no cursor yet, nothing is stored. If the relay was already resuming from `backfillUntil`, that same cursor is written again. The next cycle repeats the window either way.
+
+A relay with no `lastSyncAt` is walked with no `since`, backward from now, or from a persisted `backfillUntil` when an earlier cycle stopped at the page cap. Once `lastSyncAt` exists, the next refresh uses `since = lastSyncAt - NIP35_OVERLAP_SEC` (default 900 seconds; values below 60 are raised to 60) so a disconnect does not drop events published near the boundary.
+
+A kind-2003 event is indexed only when its signature verifies and it parses as NIP-35: one title of at most 200 characters, one 40-hex `x` infohash, content of at most 4000 characters, and at most 2000 tags. Rejected events are not stored and do not occupy the dedupe cache, so a later valid copy can still be indexed. Search text is the title, description, categories, external ids, file paths, and the `format`, `license`, `architecture`, `quantization`, `params`, `revision`, and `upstream` tags. The result URL is the magnet URI built from the accepted tags.
+
+Log lines: `Completed NIP-35 initial backfill page` when that relay has no `lastSyncAt`, `Completed NIP-35 incremental refresh page` when it does, `NIP-35 sync reached its page bound` when the cycle will resume, and `NIP-35 source sync failed` when that relay's checkpoint is left unchanged.
 
 See the [backend README](backend/) and [Content Policy](CONTRIBUTING.md) for details.
 
